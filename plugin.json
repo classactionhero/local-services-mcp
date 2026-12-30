@@ -1,0 +1,6 @@
+{
+  "name": "local-services",
+  "version": "1.0.0",
+  "description": "Austin, TX home services for agents: 98 real businesses, hours, quotes, triage, contractor checks.",
+  "mcpServers": "./mcp.json"
+}
