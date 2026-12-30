@@ -51,7 +51,7 @@ def main():
         try:
             L(f"trying {ep}")
             req = urllib.request.Request(ep, data=urllib.parse.urlencode({"data": QUERY}).encode(),
-                headers={"User-Agent": "local-services-mcp-refresh/1.0 (Austin pilot; contact jzeichner@gmail.com)"})
+                headers={"User-Agent": "local-services-mcp-refresh/1.0 (Austin pilot; contact press@classactionhero.app)"})
             with urllib.request.urlopen(req, timeout=180) as r:
                 data = json.loads(r.read().decode())
             L(f"ok from {ep}: {len(data.get('elements', []))} raw elements")
