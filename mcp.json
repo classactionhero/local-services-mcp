@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "local-services": {
+      "url": "https://local-services-mcp.jzeichner.workers.dev/mcp",
+      "type": "streamable-http"
+    }
+  }
+}
