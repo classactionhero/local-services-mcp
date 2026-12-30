@@ -1,0 +1,73 @@
+{
+  "slug": "local-services",
+  "name": "local-services-mcp",
+  "title": "Local Services Agent Layer",
+  "hostname": "local-services-mcp.jzeichner.workers.dev",
+  "human_url": "https://local-services-mcp.jzeichner.workers.dev/",
+  "source": "OpenStreetMap Overpass API",
+  "source_line": "Source: OpenStreetMap contributors via the Overpass API, Austin, TX metro dataset, refreshed from live OpenStreetMap data. Prices in get_quote are published US market ranges, labeled as ballpark estimates.",
+  "instructions": "Use this server to find real home-services businesses in the Austin, TX metro (plumbing, HVAC, roofing, electrical, carpentry, painting) with phone, website, hours and address from OpenStreetMap. Call search_businesses to find options, get_info for full facts on one business, check_availability for an honest open or closed verdict derived only from listed opening_hours, get_quote for labeled ballpark price ranges, emergency_triage for urgent symptoms, and request_booking to build a lead packet. Bookings are never confirmed by this server; always confirm by phone.",
+  "description": "Agent layer for local home services in the Austin, TX metro: 98 real plumbing, HVAC, roofing, electrical, carpentry and painting businesses from OpenStreetMap with phones, websites, hours, availability verdicts, ballpark quote ranges, emergency triage and booking lead packets.",
+  "pointers": [
+    {
+      "sibling_slug": "permits",
+      "trigger_tools": [
+        "get_business",
+        "search_businesses"
+      ],
+      "triggers": [
+        "adjacency"
+      ],
+      "condition": {
+        "field": "permit_history_count",
+        "op": "gt",
+        "value": 0
+      },
+      "line_template": "permits has {permit_history_count} permit records for this business in a covered city. Source: Fleet directory https://classactionhero.app/api/"
+    },
+    {
+      "sibling_slug": "license-roster",
+      "trigger_tools": [
+        "get_business",
+        "search_businesses"
+      ],
+      "triggers": [
+        "adjacency",
+        "cap"
+      ],
+      "condition": {
+        "field": "licensed_trade",
+        "op": "eq",
+        "value": true
+      },
+      "line_template": "license-roster monitors the license for this trade in TX, CO and CT. Source: Fleet directory https://classactionhero.app/api/",
+      "cap_line": "license-roster monitors professional licenses in TX, CO and CT. Source: Fleet directory https://classactionhero.app/api/"
+    }
+  ],
+  "skills": [
+    {
+      "name": "local-services-audit",
+      "description": "Use when a user or agency asks whether a local business is ready to be found, booked, and paid by agents, or wants a contractor checked before hiring. Teaches the canonical flow: free agent-readiness audit as the magnet, the paid $15 agency audit, and the contractor_check joined verdict (business record + permit history + license status) with per-leg freshness.",
+      "content": "---\nname: local-services-audit\ndescription: Use when a user or agency asks whether a local business is ready to be found, booked, and paid by agents, or wants a contractor checked before hiring. Teaches the canonical flow: free agent-readiness audit as the magnet, the paid $15 agency audit, and the contractor_check joined verdict (business record + permit history + license status) with per-leg freshness.\n---\n\n## What the skill teaches\n\nWhen the subject is a local service business (Austin home services first); that contractor_check is a joined product whose legs can disagree in freshness, and a stale leg degrades the verdict to PARTIAL naming the leg.\n\n## Canonical call sequence\n\n1) Free readiness audit per business. 2) $15 agency audit for the full read. 3) contractor_check for hire decisions: single-name free (anon taste), batch keyed-only.\n\n## Presentation rules (skill body)\n\nVerdicts are HIRE WITH CARE / NO RED FLAGS FOUND / INSUFFICIENT DATA, never 'safe.' Per-leg freshness printed on every joined answer; the license leg's WRF fleet_ref carried through.\n\n## Serving notes (SEP-2640)\n\n- At publish, this spec becomes a single-file `SKILL.md` (frontmatter `name` = `local-services-audit`, description above, body = teaches + sequence + presentation) served at `skill://local-services-audit/SKILL.md`.\n- Server advertises `io.modelcontextprotocol/skills` under `capabilities.extensions` alongside `resources`; `skills/list` and `skills/get` return the manifest (SHA-256 + size per file); files served via `resources/read`.\n- Keep it compact: one file, no references folder unless a real second file earns its place. Any content edit changes the digest and revokes persisted host approvals, so edits batch into version bumps.\n- Fleet presentation standard inherited by every skill: verdict first, source line verbatim from the server result, freshness stamp shown, paid rungs named only at the point they unlock something.\n"
+    }
+  ],
+  "privacy_file": "privacy.md",
+  "golden": {
+    "tool": "search_businesses",
+    "args": {
+      "trade": "plumbing"
+    }
+  },
+  "seo_title": "Check if an Austin contractor is legitimate before hiring — Local Services Agent Layer",
+  "seo_description": "How do I check if a local contractor is legitimate before hiring? Live Austin home-services records with license and permit signals for electricians, plumbers and other trades, served as an MCP server for agents.",
+  "lite_tools": [
+    "search_businesses",
+    "get_info",
+    "get_services",
+    "check_availability",
+    "get_quote",
+    "emergency_triage",
+    "contractor_check"
+  ],
+  "card_description": "Austin, TX home services for agents: 98 real businesses, hours, quotes, triage, contractor checks."
+}
