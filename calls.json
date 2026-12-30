@@ -1,0 +1,96 @@
+[
+ {
+  "arguments": {
+   "trade": "plumbing"
+  },
+  "name": "search_businesses",
+  "note": "G1 plumbing search, expect 22 incl Economy Plumbing"
+ },
+ {
+  "arguments": {
+   "business_id": "biz-055"
+  },
+  "name": "get_info",
+  "note": "G2 ARS Rescue Rooter full facts"
+ },
+ {
+  "arguments": {
+   "business_id": "biz-004"
+  },
+  "name": "get_info",
+  "note": "G3 Georgetown Woodwork nulls stay null"
+ },
+ {
+  "arguments": {
+   "business_id": "biz-025"
+  },
+  "name": "check_availability",
+  "note": "G4 TruTec Electric 24/7 OPEN NOW"
+ },
+ {
+  "arguments": {
+   "business_id": "biz-012"
+  },
+  "name": "check_availability",
+  "note": "G5 Beckett HOURS UNKNOWN"
+ },
+ {
+  "arguments": {
+   "trade": "hvac"
+  },
+  "name": "get_services",
+  "note": "services list hvac"
+ },
+ {
+  "arguments": {
+   "service": "water_heater_replacement",
+   "trade": "plumbing"
+  },
+  "name": "get_quote",
+  "note": "G6 ballpark 1200-3500"
+ },
+ {
+  "arguments": {
+   "business_id": "biz-055",
+   "description": "Kitchen sink will not drain",
+   "service": "drain cleaning"
+  },
+  "name": "request_booking",
+  "note": "lead packet, not confirmed"
+ },
+ {
+  "arguments": {
+   "symptom": "burst pipe flooding kitchen"
+  },
+  "name": "emergency_triage",
+  "note": "G7 plumbing EMERGENCY, shut off water"
+ },
+ {
+  "arguments": {},
+  "name": "template_stats",
+  "note": "G8 stats total 98"
+ },
+ {
+  "name": "contractor_check",
+  "arguments": {
+   "name": "TruTec Electric"
+  },
+  "note": "J-G1 joined: license VALID 34309, PARTIAL permits acceptable"
+ },
+ {
+  "name": "contractor_check",
+  "arguments": {
+   "name": "Nonexistent Plumbing XYZ 12345"
+  },
+  "note": "J-G2 unknown business INSUFFICIENT DATA base"
+ },
+ {
+  "name": "contractor_check_batch",
+  "arguments": {
+   "names": [
+    "TruTec Electric"
+   ]
+  },
+  "note": "J-G3 anonymous batch returns key signup message (isError expected)"
+ }
+]
