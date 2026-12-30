@@ -1,0 +1,273 @@
+// === TOOLS (per-server) ==============================================
+const TRADES = ["plumbing", "hvac", "roofing", "electrical", "carpentry", "painting"];
+
+// --- J2 contractor_check orchestration (synergy spec, BUILD-NOW) ----
+// Calls sibling servers over Cloudflare service bindings via
+// fleetFetch (a Worker fetching a *.workers.dev URL gets error
+// 1042; fixed 2026-12-28). No imports, no shared DB. A failed or
+// slow leg degrades the verdict
+// to PARTIAL with the leg named; the call itself never fails.
+const SIBLINGS = {
+  permits: { binding: "PERMITS_MCP", url: "https://permits-mcp.jzeichner.workers.dev/mcp" },
+  license: { binding: "LICENSE_ROSTER_MCP", url: "https://license-roster-mcp.jzeichner.workers.dev/mcp" },
+};
+const BOARD_LABEL = { TX: "TX-TDLR", CO: "CO-DORA", CT: "CT-ELICENSE" };
+async function callSibling(sibling, tool, args, env) {
+  const res = await fleetFetch(env, sibling.binding, sibling.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": "local-services-mcp/1.0 contractor_check" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const text0 = await res.text();
+  if (text0.includes("error code: 1042")) throw new Error("sibling unreachable: Cloudflare 1042 on a workers.dev fetch from a Worker; the service binding for this leg is missing or misnamed (fleet fix 2026-12-28)");
+  let body = null;
+  try { body = JSON.parse(text0); } catch { throw new Error("sibling returned non-JSON (HTTP " + res.status + ")"); }
+  const result = (body && body.result) || {};
+  const texts = (result.content || []).filter((c) => c.type === "text").map((c) => c.text);
+  if (result.isError) throw new Error(texts[0] || "sibling returned an error");
+  let parsed = null;
+  try { parsed = JSON.parse(texts[0]); } catch { /* keep raw text */ }
+  return { parsed, raw: texts[0] || "", source_line: texts[1] || (parsed && parsed.source ? "Source: " + parsed.source : null) };
+}
+function findBusiness(data, name) {
+  const q = String(name || "").toLowerCase().trim();
+  if (!q) return null;
+  return data.businesses.find((b) => b.name.toLowerCase() === q)
+    || data.businesses.find((b) => b.name.toLowerCase().includes(q) || q.includes(b.name.toLowerCase()))
+    || null;
+}
+async function contractorCheckCore(name, city, state, data, env) {
+  const legs = {};
+  const degraded = [];
+  // (a) Own leg: business record + agent-readiness.
+  const b = findBusiness(data, name);
+  const readiness = b ? { has_phone: !!b.phone, has_website: !!b.website, has_hours: !!b.opening_hours, score_of_3: (b.phone ? 1 : 0) + (b.website ? 1 : 0) + (b.opening_hours ? 1 : 0) } : null;
+  legs.business = { status: b ? "found" : "not_found", as_of: data.refreshed, source_line: SOURCE_LINE, business: b ? compact(b) : null, agent_readiness: readiness };
+  // (b) Permits leg and (c) license leg run in parallel, each with
+  // its own 8s timeout inside callSibling.
+  let permitsSummary = { permits_last_24_months: null, open_count: null, expired_count: null };
+  const permitCities = ["austin", "chicago", "nyc"];
+  const permitsLeg = async () => {
+  if (!permitCities.includes(String(city).toLowerCase())) {
+    legs.permits = { status: "UNAVAILABLE", reason: `permits leg does not cover ${city}`, as_of: null, source_line: null };
+    degraded.push("permits");
+  } else {
+    try {
+      const r = await callSibling(SIBLINGS.permits, "permit_search", { city: String(city).toLowerCase(), name: name }, env);
+      const p = r.parsed || {};
+      const arr = p.permits || p.results || p.rows || null;
+      if (Array.isArray(arr)) {
+        const cutoff = Date.now() - 24 * 30.44 * 24 * 3600 * 1000;
+        const recent = arr.filter((x) => { const d = Date.parse(x.issue_date || x.issued_date || x.date || ""); return isNaN(d) || d >= cutoff; });
+        permitsSummary = { permits_last_24_months: recent.length, open_count: recent.filter((x) => /active|issued|open|progress/i.test(String(x.status || ""))).length, expired_count: recent.filter((x) => /expired/i.test(String(x.status || ""))).length };
+      } else if (typeof p.count === "number" || typeof p.total === "number") {
+        permitsSummary.permits_last_24_months = p.count ?? p.total;
+      }
+      legs.permits = { status: "ok", as_of: p.as_of || p.generated_at || new Date().toISOString(), source_line: r.source_line, summary: permitsSummary, detail: p.verdict || p.detail || undefined };
+    } catch (e) {
+      legs.permits = { status: "UNAVAILABLE", reason: String(e.message || e).slice(0, 160), as_of: null, source_line: null };
+      degraded.push("permits");
+    }
+  }
+  };
+  // (c) License leg.
+  let lic = { verdict: null, license_number: null, status: null, expiration_date: null, fleet_ref: null };
+  const board = BOARD_LABEL[state] ? state : null;
+  const licenseLeg = async () => {
+  if (!board) {
+    legs.license = { status: "UNAVAILABLE", reason: `license leg covers TX, CO and CT only, not ${state}`, as_of: null, source_line: null };
+    degraded.push("license");
+  } else {
+    try {
+      const r = await callSibling(SIBLINGS.license, "check_license", { board, name: name }, env);
+      const p = r.parsed || {};
+      const rec = p.record || {};
+      lic = { verdict: p.verdict || null, license_number: rec.license_number || p.license_number || null, license_type: rec.license_type || null, status: rec.status || p.verdict || null, expiration_date: rec.expiration_date || null, days_to_expiry: rec.days_to_expiry ?? null, holder: rec.name || null };
+      if (lic.license_number) {
+        lic.fleet_ref = `license-roster:${BOARD_LABEL[board]}:${lic.license_number}`;
+        lic.wrf_row = { roster_id: "cust_<api-tiers customer id>", entity: { kind: "license", fleet_ref: lic.fleet_ref, display_name: rec.name || name, jurisdiction: board, attributes: { license_type: rec.license_type || null, expiration_date: rec.expiration_date || null } }, watch: { events: ["expiry_30d", "discipline_new", "status_change"], channels: ["webhook", "email"] } };
+      }
+      legs.license = { status: "ok", as_of: p.as_of || p.generated_at || new Date().toISOString(), source_line: r.source_line, license: lic };
+    } catch (e) {
+      legs.license = { status: "UNAVAILABLE", reason: String(e.message || e).slice(0, 160), as_of: null, source_line: null };
+      degraded.push("license");
+    }
+  }
+  };
+  await Promise.all([permitsLeg(), licenseLeg()]);
+  // degraded order normalized for stable verdict strings
+  const order = ["permits", "license"];
+  degraded.sort((x, y) => order.indexOf(x) - order.indexOf(y));
+  // Verdict. Never the word safe as a verdict.
+  const flags = [];
+  if (lic.verdict === "EXPIRED") flags.push("license is EXPIRED");
+  if (lic.verdict === "DISCIPLINED") flags.push("license carries discipline");
+  if (permitsSummary.expired_count) flags.push(`${permitsSummary.expired_count} expired permit(s) in the last 24 months`);
+  if (b && lic.verdict === "NOT_FOUND") flags.push("no license record found on the state board for this name, license could not be confirmed");
+  if (b && readiness && readiness.score_of_3 === 0) flags.push("business lists no phone, website or hours in the public record");
+  let base;
+  if (!b && (!lic.verdict || lic.verdict === "NOT_FOUND") && !permitsSummary.permits_last_24_months) base = "INSUFFICIENT DATA";
+  else if (flags.length) base = "HIRE WITH CARE";
+  else if (lic.verdict === "VALID" || lic.verdict === "EXPIRING") base = "NO RED FLAGS FOUND";
+  else if (!b && !lic.verdict) base = "INSUFFICIENT DATA";
+  else base = "HIRE WITH CARE";
+  const verdict = degraded.length ? `PARTIAL: ${degraded.join(" and ")} leg unavailable. Base verdict: ${base}` : base;
+  return { verdict, base_verdict: base, degraded_legs: degraded, flags, name, city, state, legs, license: lic, permits: permitsSummary };
+}
+const TOOLS = {
+  search_businesses: {
+    title: "Search Businesses",
+    description: "Who are the real plumbers / HVAC techs / roofers near Austin? Searches real home-services businesses in the Austin, TX metro by trade (plumbing, HVAC, roofing, electrical, carpentry, painting) and optional keyword, and returns a verdict count plus compact records with phone, website, hours, and address from OpenStreetMap. Call first when a user needs a tradesperson near Austin.",
+    example: 'search_businesses with {"trade":"plumbing"}',
+    inputSchema: { type: "object", properties: { trade: { description: "Trade to search: one of plumbing, hvac, roofing, electrical, carpentry, painting. Coverage is the Austin, TX metro.", type: "string", enum: TRADES }, query: { description: "Optional keyword fragment matched against business names and details.", type: "string" }, open_now: { description: "When true, return only businesses whose listed OpenStreetMap hours say they are open right now (Austin local time).", type: "boolean" } }, required: [] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, count: { type: "number" }, businesses: { type: "array" } }, ["verdict", "count"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      let list = data.businesses.slice();
+      if (args.trade) list = list.filter((b) => b.trade === args.trade);
+      if (args.query) { const q = String(args.query).toLowerCase(); list = list.filter((b) => (b.name + " " + (b.address || "")).toLowerCase().includes(q)); }
+      if (args.open_now) list = list.filter((b) => availability(b).verdict === "OPEN NOW");
+      return dataResult({ verdict: `${list.length} matching businesses in the Austin, TX metro${args.trade ? " for trade " + args.trade : ""}.`, count: list.length, businesses: list.slice(0, 20).map(compact), note: list.length > 20 ? "Showing first 20. Narrow with query or trade." : undefined }, data);
+    },
+  },
+  get_info: {
+    title: "Get Business Info",
+    description: "What are this business's full details? Pass a business id from search_businesses and get the complete structured record: name, trade, phone, website, opening_hours, street address, coordinates, and the OpenStreetMap node reference. Fields OpenStreetMap does not list are returned as null, never invented.",
+    example: 'get_info with {"business_id":"biz-057"}',
+    inputSchema: { type: "object", properties: { business_id: { description: "Business id from search_businesses, for example \"biz-057\".", type: "string" } }, required: ["business_id"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, business: { type: "object" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const b = byId(data, args.business_id);
+      if (!b) return toolError(`No business with id ${args.business_id}. Run search_businesses first to get a valid id.`);
+      return dataResult({ verdict: `${b.name} (${b.trade}) in the Austin, TX metro. Phone ${b.phone || "not listed"}, website ${b.website || "not listed"}, hours ${b.opening_hours || "not listed"}.`, business: b }, data);
+    },
+  },
+  get_services: {
+    title: "Get Services by Trade",
+    description: "What jobs does this trade actually cover? Lists the typical services for a home-services trade (for example the standard plumbing job list), so a user's problem can be matched to the right trade and service name before searching for businesses or asking for a ballpark quote. The list is the trade's standard catalog, not what any one business offers; use search_businesses to find actual providers for a job and get_quote for a ballpark price on one job.",
+    example: 'get_services with {"trade":"hvac"}',
+    inputSchema: { type: "object", properties: { trade: { description: "Trade whose typical service list to return: one of plumbing, hvac, roofing, electrical, carpentry, painting.", type: "string", enum: TRADES } }, required: ["trade"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, services: { type: "array" } }, ["verdict", "services"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const s = SERVICES[args.trade];
+      if (!s) return toolError(`Unknown trade ${args.trade}. Valid trades: ${TRADES.join(", ")}.`);
+      const count = data.businesses.filter((b) => b.trade === args.trade).length;
+      return dataResult({ verdict: `${s.length} typical ${args.trade} services. ${count} Austin metro businesses in this dataset list this trade.`, trade: args.trade, services: s, business_count: count }, data);
+    },
+  },
+  check_availability: {
+    title: "Check Availability",
+    description: "Is this business open right now? Answers only from the opening_hours listed in OpenStreetMap, in Austin local time: OPEN NOW, CLOSED with the next listed opening, or HOURS UNKNOWN when no hours are listed. It never invents booked slots; always confirm by phone.",
+    example: 'check_availability with {"business_id":"biz-027"}',
+    inputSchema: { type: "object", properties: { business_id: { description: "Business id from search_businesses, for example \"biz-027\".", type: "string" } }, required: ["business_id"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const b = byId(data, args.business_id);
+      if (!b) return toolError(`No business with id ${args.business_id}. Run search_businesses first to get a valid id.`);
+      const a = availability(b);
+      return dataResult({ verdict: `${a.verdict}: ${b.name}. ${a.detail}`, business_id: b.id, name: b.name, availability: a.verdict, detail: a.detail, next_open: a.next_open || null, opening_hours: b.opening_hours, phone: b.phone, confirm: `Confirm by phone${b.phone ? " at " + b.phone : ""} before relying on this.` }, data);
+    },
+  },
+  get_quote: {
+    title: "Get Ballpark Quote",
+    description: "What should this home-service job roughly cost? Returns a ballpark price range for a common job by trade and service key, from published US home-service market price ranges, clearly labeled a ballpark estimate only. It is not a binding quote from any named business; the binding price comes from the business itself.",
+    example: 'get_quote with {"trade":"plumbing","service":"water_heater_replacement"}',
+    inputSchema: { type: "object", properties: { trade: { description: "Trade for the ballpark range: one of plumbing, hvac, roofing, electrical, carpentry, painting.", type: "string", enum: TRADES }, service: { description: "Service key for the job, from get_services (for example \"water_heater_replacement\").", type: "string" } }, required: ["trade", "service"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const cat = QUOTES[args.trade];
+      if (!cat) return toolError(`Unknown trade ${args.trade}. Valid trades: ${TRADES.join(", ")}.`);
+      const key = String(args.service || "").toLowerCase().replace(/[\s-]+/g, "_");
+      const range = cat[key];
+      if (!range) return toolError(`No ballpark range for ${args.trade}/${args.service}. Available services for ${args.trade}: ${Object.keys(cat).join(", ")}.`);
+      return dataResult({ verdict: `BALLPARK ESTIMATE ONLY: ${args.trade} ${key.replace(/_/g, " ")} typically runs $${range[0]} to $${range[1]} in published US market ranges. Not a binding quote from any business.`, trade: args.trade, service: key, ballpark_low_usd: range[0], ballpark_high_usd: range[1], label: "Ballpark estimate from published US home-service price ranges, not a binding quote.", next_step: "Pick a business with search_businesses and confirm the real price by phone." }, data);
+    },
+  },
+  request_booking: {
+    title: "Request Booking (Lead Packet)",
+    description: "How do I hand this job to the business? Builds a booking lead packet for one business: its phone and website plus a structured summary of the requested service, problem description, and preferred time, ready for an agent or human to hand off. This does NOT confirm a booking; the booking is only real once the business confirms it by phone or through its own site.",
+    example: 'request_booking with {"business_id":"biz-057","service":"drain cleaning","description":"Kitchen sink will not drain"}',
+    inputSchema: { type: "object", properties: { business_id: { description: "Business id from search_businesses, for example \"biz-057\".", type: "string" }, service: { description: "The service being requested, for example \"drain cleaning\".", type: "string" }, description: { description: "Free-text description of the problem or job, carried into the lead packet (for example \"Kitchen sink will not drain\").", type: "string" }, preferred_time: { description: "Preferred time as free text (for example \"tomorrow morning\"); passed through to the business, never confirmed by this server.", type: "string" }, customer_name: { description: "Customer name to put on the lead packet.", type: "string" } }, required: ["business_id", "service"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const b = byId(data, args.business_id);
+      if (!b) return toolError(`No business with id ${args.business_id}. Run search_businesses first to get a valid id.`);
+      const summary = [`Service: ${args.service}`, args.description ? `Problem: ${args.description}` : null, args.preferred_time ? `Preferred time: ${args.preferred_time}` : null, args.customer_name ? `Customer: ${args.customer_name}` : null].filter(Boolean).join(". ");
+      return dataResult({ verdict: `LEAD PACKET READY, BOOKING NOT CONFIRMED: contact ${b.name}${b.phone ? " at " + b.phone : ""} to book. This server does not confirm bookings.`, status: "not_confirmed_lead_packet", business: compact(b), request_summary: summary, handoff: `Call ${b.phone || "the business (no phone listed)"}${b.website ? " or use " + b.website : ""} and give them the request summary. The booking exists only when the business confirms it.` }, data);
+    },
+  },
+  emergency_triage: {
+    title: "Emergency Triage",
+    description: "This home problem is urgent — who do I call and what do I do first? Triage from the symptom: returns the likely trade, an urgency verdict, immediate safety steps (shut off the main water valve for a burst pipe; leave the house and call the gas utility for a gas smell), plus Austin businesses in that trade with phones, 24/7 listings first.",
+    example: 'emergency_triage with {"symptom":"burst pipe flooding kitchen"}',
+    inputSchema: { type: "object", properties: { symptom: { description: "The urgent problem in plain words, for example \"burst pipe flooding kitchen\" or \"smell of gas\".", type: "string" } }, required: ["symptom"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const s = String(args.symptom || "").toLowerCase();
+      let trade = "plumbing", urgency = "URGENT", steps = ["Stop using the affected fixture or area until it is checked."];
+      if (/gas|smell.*egg|rotten egg/.test(s)) { trade = "plumbing"; urgency = "EMERGENCY"; steps = ["Leave the house immediately, do not flip switches or light anything.", "From outside, call 911 or your gas utility emergency line.", "Do not re-enter until the utility or fire department says it is safe."]; }
+      else if (/burst|flood|leak|pipe|sewer|drain|water heater|toilet|no water/.test(s)) { trade = "plumbing"; urgency = "EMERGENCY"; steps = ["Shut off the main water valve (usually near the street meter or where the main line enters the house).", "Turn off power to affected areas if water is near outlets or appliances.", "Move valuables off the floor and start removing standing water if safe."]; }
+      else if (/spark|shock|burning smell|breaker|outage|no power|panel/.test(s)) { trade = "electrical"; urgency = "EMERGENCY"; steps = ["Do not touch sparking or hot outlets or panels.", "Turn off the affected breaker if you can do so safely and dry-handed.", "If there is fire or smoke, leave and call 911."]; }
+      else if (/roof|shingle|ceiling.*(leak|stain|drip)|storm damage/.test(s)) { trade = "roofing"; urgency = "URGENT"; steps = ["Put a container under any active drip and move items away from the wet area.", "Do not climb on a wet or damaged roof.", "Photograph the damage from the ground for the roofer and any insurance claim."]; }
+      else if (/no heat|furnace|no ac|air condition|hvac|freezing|carbon monoxide/.test(s)) { trade = "hvac"; urgency = "URGENT"; steps = ["Check the thermostat batteries and the breaker for the unit.", "If you smell gas or a carbon monoxide alarm sounds, leave and call 911.", "Use safe supplemental heat only, never ovens or grills indoors."]; }
+      else if (/door|deck|fence|tree.*(fall|damage)|cabinet/.test(s)) { trade = "carpentry"; urgency = "STANDARD"; steps = ["Secure the area so people and pets stay clear of the damage."]; }
+      const list = data.businesses.filter((b) => b.trade === trade).sort((a, b2) => ((b2.opening_hours === "24/7") - (a.opening_hours === "24/7")) || ((b2.phone ? 1 : 0) - (a.phone ? 1 : 0))).slice(0, 5);
+      return dataResult({ verdict: `${urgency}: symptom points to trade ${trade}. Do the safety steps first, then call a business below and confirm by phone.`, likely_trade: trade, urgency, safety_steps: steps, call_first: list.map(compact), note: "If anyone is in danger, call 911 first. This triage is guidance, not a diagnosis." }, data);
+    },
+  },
+  contractor_check: {
+    title: "Contractor Check (Joined)",
+    description: "Should I hire this contractor? Runs a joined check on one contractor or home-services business across three live sources — this server's Austin business record and agent-readiness facts, permit history by business name from the permits MCP server, and license status on the state board (TX TDLR, CO DORA, CT eLicense) from the license roster MCP server — and returns the verdict first: HIRE WITH CARE, NO RED FLAGS FOUND, or INSUFFICIENT DATA, degrading to PARTIAL with the unavailable leg named. Never a guarantee; confirm by phone.",
+    example: 'contractor_check with {"name":"TruTec Electric"}',
+    inputSchema: { type: "object", properties: { name: { description: "Contractor or home-services business name to check, for example \"TruTec Electric\".", type: "string" }, city: { description: "Optional city to narrow the permit-history leg of the check.", type: "string" }, state: { description: "Optional state code for the license leg (boards covered: TX TDLR, CO DORA, CT eLicense).", type: "string" } }, required: ["name"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data, callCtx) {
+      const out = await contractorCheckCore(String(args.name || ""), args.city || "Austin", String(args.state || "TX").toUpperCase(), data, callCtx && callCtx.env);
+      return dataResult(out, data);
+    },
+  },
+  contractor_check_batch: {
+    title: "Contractor Check Batch (Keyed)",
+    description: "Should I hire any of these contractors? The batch contractor_check for agencies and property managers: runs the same three-leg joined check for up to 25 business names in one call and returns one verdict block per name. This is a keyed tool, part of the paid motion: anonymous callers get the free API key signup message instead of results, and a free key works across the whole fleet.",
+    example: 'contractor_check_batch with {"names":["TruTec Electric","Kidd Roofing"]}',
+    inputSchema: { type: "object", properties: { names: { description: "Up to 25 contractor or business names to check in one call.", type: "array", items: { type: "string" }, maxItems: 25 }, city: { description: "Optional city applied to every name's permit-history leg.", type: "string" }, state: { description: "Optional state code applied to every name's license leg (TX, CO, or CT boards).", type: "string" } }, required: ["names"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data, callCtx) {
+      if (!callCtx || !callCtx.auth) {
+        return toolError(`contractor_check_batch is a keyed tool for agencies and property managers. A free API key unlocks it and works across the whole fleet: sign up with your email at ${KEY_SIGNUP_URL} and send the key as an Authorization: Bearer header with your MCP requests. Single contractor_check calls stay free and anonymous.`);
+      }
+      const names = (args.names || []).slice(0, 25).map(String);
+      if (!names.length) return toolError("names must be a non-empty array of up to 25 business names.");
+      const city = args.city || "Austin", state = String(args.state || "TX").toUpperCase();
+      const results = [];
+      for (let i = 0; i < names.length; i += 5) {
+        results.push(...await Promise.all(names.slice(i, i + 5).map((n) => contractorCheckCore(n, city, state, data, callCtx && callCtx.env))));
+      }
+      const counts = {};
+      for (const r of results) counts[r.base_verdict] = (counts[r.base_verdict] || 0) + 1;
+      return dataResult({ verdict: `Batch contractor check for ${results.length} names in ${city}, ${state}: ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ")}. Per-name detail below.`, count: results.length, summary_counts: counts, results }, data);
+    },
+  },
+  template_stats: {
+    title: "Template Stats",
+    description: "How good is the business data behind this server? Reports total businesses, counts by trade, how many list a phone, website, opening hours, or address, the pilot metro, and the refresh date. Call it to judge coverage and data quality before relying on search results, or when auditing the template for a new metro.",
+    example: 'template_stats with {}',
+    inputSchema: { type: "object", properties: {} },
+    outputSchema: envelopeSchema({ verdict: { type: "string" } }, ["verdict"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const block = dataBlock(data);
+      return dataResult({ verdict: `${block.total_businesses} real businesses in the ${block.metro} dataset, refreshed ${block.refreshed}. ${block.with_phone} list a phone, ${block.with_website} a website, ${block.with_opening_hours} opening hours.`, stats: block }, data);
+    },
+  },
+};
+// === END TOOLS =======================================================
