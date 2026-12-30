@@ -1,0 +1,1 @@
+{"script_name": "local-services-mcp", "vars": {}, "d1": [], "services": [{"binding": "API_TIERS", "service": "cah-api-tiers"}, {"binding": "PERMITS_MCP", "service": "permits-mcp"}, {"binding": "LICENSE_ROSTER_MCP", "service": "license-roster-mcp"}]}
