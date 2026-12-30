@@ -1,9 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "app.classactionhero/local-services",
-  "description": "Austin, TX home services for agents: 98 real businesses, hours, quotes, triage, contractor checks.",
+  "description": "Austin home services: find electricians, plumbers, HVAC; check contractor licenses; hours, quotes.",
   "title": "Local Services Agent Layer",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "websiteUrl": "https://local-services-mcp.jzeichner.workers.dev/",
   "remotes": [
     {
