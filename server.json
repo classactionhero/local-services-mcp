@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "app.classactionhero/local-services",
+  "description": "Austin, TX home services for agents: 98 real businesses, hours, quotes, triage, contractor checks.",
+  "title": "Local Services Agent Layer",
+  "version": "1.0.1",
+  "websiteUrl": "https://local-services-mcp.jzeichner.workers.dev/",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://local-services-mcp.jzeichner.workers.dev/mcp"
+    }
+  ],
+  "repository": {
+    "url": "https://github.com/classactionhero/local-services-mcp",
+    "source": "github"
+  }
+}
