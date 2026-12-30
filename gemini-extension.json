@@ -1,0 +1,10 @@
+{
+  "name": "local-services",
+  "description": "Austin, TX home services for agents: 98 real businesses, hours, quotes, triage, contractor checks.",
+  "version": "1.0.0",
+  "mcpServers": {
+    "local-services": {
+      "httpUrl": "https://local-services-mcp.jzeichner.workers.dev/mcp"
+    }
+  }
+}
